@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime,timezone
 import httpx
 from source import *
-VERSION='1.2 Official Transfers & Staff — Reliability'
+VERSION='1.3 Official Transfers & Staff — Final Reliability'
 class Store:
  def __init__(self,path):
   self.c=sqlite3.connect(path);self.c.row_factory=sqlite3.Row
@@ -33,6 +33,48 @@ class Bot:
   r=await self.tg.post('https://api.telegram.org/bot'+self.token+'/'+method,json=d);j=r.json()
   if not j.get('ok'):raise TGError(j)
   return j['result']
+ async def photo(self,**kw):
+  try:return await self.api('sendPhoto',**kw)
+  except TGError as e:
+   if e.d.get('error_code')!=400:raise
+   self.db.log('photo URL rejected: '+str(e.d.get('description',''))[:250])
+   # Explicit rejected request only: safe to retry as multipart, never on unknown delivery.
+   try:payload=await self.download_photo(kw['photo'])
+   except Exception as exc:
+    self.db.log('photo download failed: '+type(exc).__name__);raise e
+   try:return await self.multipart_photo(payload,kw)
+   except TGError as exc:
+    self.db.log('photo upload rejected: '+str(exc.d.get('error_code')));raise
+ async def edit_photo(self,chat_id,message_id,pic,caption):
+  media={'type':'photo','media':pic,'caption':caption,'parse_mode':'HTML'}
+  try:return await self.api('editMessageMedia',chat_id=chat_id,message_id=message_id,media=media)
+  except TGError as e:
+   if e.d.get('error_code')!=400:raise
+   try:data,ct=await self.download_photo(pic)
+   except Exception as exc:self.db.log('edit photo download failed: '+type(exc).__name__);raise e
+   media['media']='attach://photo';ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[ct]
+   r=await self.tg.post('https://api.telegram.org/bot'+self.token+'/editMessageMedia',data={'chat_id':str(chat_id),'message_id':str(message_id),'media':json.dumps(media,ensure_ascii=False)},files={'photo':('chelsea.'+ext,data,ct)})
+   j=r.json()
+   if not j.get('ok'):raise TGError(j)
+   return j['result']
+ async def download_photo(self,u):
+  if not image(u):raise ValueError('unapproved image host')
+  async with self.client.http.stream('GET',image(u),follow_redirects=False) as r:
+   r.raise_for_status();ct=r.headers.get('content-type','').split(';')[0].lower()
+   if ct not in ('image/jpeg','image/png','image/webp'):raise ValueError('unsupported image')
+   chunks=[];size=0
+   async for chunk in r.aiter_bytes():
+    size+=len(chunk)
+    if size>10_000_000:raise ValueError('image too large')
+    chunks.append(chunk)
+   if not size:raise ValueError('empty image')
+   return b''.join(chunks),ct
+ async def multipart_photo(self,payload,kw):
+  data,ct=payload;ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[ct]
+  fields={k:json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list,bool)) else str(v) for k,v in kw.items() if k!='photo'}
+  r=await self.tg.post('https://api.telegram.org/bot'+self.token+'/sendPhoto',data=fields,files={'photo':('chelsea.'+ext,data,ct)});j=r.json()
+  if not j.get('ok'):raise TGError(j)
+  return j['result']
  async def send(self,text,chat=None,**kw):return await self.api('sendMessage',chat_id=self.admin if chat is None else chat,text=text,**kw)
  def status(self):
   counts=dict(self.db.c.execute('SELECT state,count(*) FROM news GROUP BY state').fetchall());p=float(self.db.get('pause','0'));return f'🔵 BLUECORE {VERSION}\nLIVE: {self.db.get("enabled")} | Тема: {self.topic()}\nИнтервал: {self.db.get("interval")} сек.\nРазрешение текста/фото: {self.authorized}\nФормат: {self.db.get("format")}\nСостояния: {counts}\nПоследняя проверка: {self.db.get("last","—")}\nПауза UTC: {datetime.fromtimestamp(p,timezone.utc).isoformat() if p>time.time() else "нет"}'
@@ -57,7 +99,7 @@ class Bot:
   for x in xs:
    x['search_mode']=search_mode; x['listing_verified']=not search_mode and not baseline
    # Unknown dates on initial snapshot are not live announcements; later search candidates require article date.
-   self.db.add(x,baseline and not search_mode and not (x['date'] and x['date']>=float(self.db.get('start'))))
+   self.db.add(x,baseline and not search_mode and bool(x['date']) and x['date']<float(self.db.get('start')))
    old=self.db.rows('WHERE url=?',(x['url'],))
    if old and old[0]['state']=='pending' and not search_mode:
     prior=json.loads(old[0]['data']); prior.update({k:v for k,v in x.items() if v}); prior['search_mode']=False; self.db.update(x['url'],data=json.dumps(prior))
@@ -74,7 +116,7 @@ class Bot:
   self.db.update(url,state='sending',topic=topic,data=json.dumps(x),kind=k)
   try:
    if photo:
-    try:m=await self.api('sendPhoto',chat_id=self.group,message_thread_id=topic,photo=photo,caption=text if len(text)<950 else short,parse_mode='HTML');mode='image' if len(text)<950 else 'photo_short'
+    try:m=await self.photo(chat_id=self.group,message_thread_id=topic,photo=photo,caption=text if len(text)<950 else short,parse_mode='HTML');mode='image' if len(text)<950 else 'photo_short'
     except TGError as e:
      if e.d.get('error_code')!=400:raise
      self.db.log('photo rejected: '+str(e.d.get('description',''))[:300]+' '+url)
@@ -114,10 +156,10 @@ class Bot:
    if not a and (not x.get('listing_verified') or not x['date']):
     self.db.update(x['url'],next=time.time()+1800);continue
    if a:
-    x.update({z:a[z] for z in ('title','category','category_url','date','image') if a.get(z)});body=a['body'];k=classify({**x,'body':body});self.db.log(f"article parsed: {len(body)} chars; category={k}; image={bool(x['image'])}; {x['url']}")
-   self.db.update(x['url'],data=json.dumps(x),kind=k or '')
+    x.update({z:a[z] for z in ('title','category','category_url','date','image') if a.get(z)});body=a['body'];x['body']=body;k=classify({**x,'body':body});self.db.log(f"article parsed: {len(body)} chars; category={k}; image={bool(x['image'])}; {x['url']}")
+   self.db.update(x['url'],data=json.dumps(x),kind=k or '',title=x['title'])
    if k=='review':self.db.update(x['url'],next=time.time()+1800);continue
-   if not k:self.db.update(x['url'],state='ignored');self.db.log('ignored: classification '+x['url']);continue
+   if not k:self.db.update(x['url'],state='ignored');self.db.log('ignored: '+(rejection(x) or 'classification')+' '+x['url']);continue
    if (x['category'].lower()=='transfer news' and not a) or (x.get('search_mode') and not x['date']) or (not x['date'] and not x.get('listing_verified')):self.db.update(x['url'],next=time.time()+1800);continue
    if x['date'] and x['date']<float(self.db.get('start')):self.db.update(x['url'],state='archive');self.db.log('archive: before activation '+x['url']);continue
    if not x['date'] or x['date']>time.time()+300:self.db.update(x['url'],next=time.time()+1800);self.db.log('pending: unverified publication date '+x['url']);continue
@@ -130,6 +172,11 @@ class Bot:
   if not self.authorized or not self.active():return
   for r in self.db.rows("WHERE state='sent' AND next<=? AND first>? ORDER BY next LIMIT 5",(time.time(),time.time()-7*86400)):
    x=json.loads(r['data']); want=self.db.get('format')=='full'
+   if x.get('delivery_body') and not x.get('body_sent') and r['topic']==self.topic():
+    try:await self.continue_body(x['url'],x,r['topic'],x['delivery_body'],r['msg'])
+    except TGError as e:self.db.update(x['url'],state='sent',next=time.time()+max(60,int(e.d.get('parameters',{}).get('retry_after',60))));self.db.log('continuation Telegram '+str(e.d.get('error_code')))
+    except Exception as e:self.db.update(x['url'],state='uncertain');self.db.log('continuation '+type(e).__name__)
+    continue
    if (x.get('body_sent') or not want) and x.get('media_sent'):self.db.update(x['url'],next=time.time()+86400*8);continue
    self.db.update(x['url'],next=time.time()+1800)
    try:a=await self.fetch_article(x)
@@ -141,27 +188,62 @@ class Bot:
    body=a['body'] if want else ''; pic=a.get('image'); short=self.render(x,r['kind']); text=self.render(x,r['kind'],body)
    try:
     if pic and not x.get('media_sent') and not x.get('photo_uncertain') and not r['extra'] and (not x.get('body_sent') or (body and len(text)<950)):
-     await self.api('editMessageMedia',chat_id=self.group,message_id=r['msg'],media={'type':'photo','media':pic,'caption':text if len(text)<950 else short,'parse_mode':'HTML'});x['media_sent']=True;x['mode']='image';x['body_sent']=bool(body and len(text)<950)
+     await self.edit_photo(self.group,r['msg'],pic,text if len(text)<950 else short);x['media_sent']=True;x['mode']='image';x['body_sent']=bool(body and len(text)<950)
     elif pic and not x.get('media_sent') and x.get('body_sent') and not x.get('photo_uncertain'):
      x['photo_uncertain']=True;self.db.update(x['url'],data=json.dumps(x))
      try:
-      await self.api('sendPhoto',chat_id=self.group,message_thread_id=r['topic'],photo=pic,reply_parameters={'message_id':r['msg']});x['media_sent']=True;x['photo_uncertain']=False
+      await self.photo(chat_id=self.group,message_thread_id=r['topic'],photo=pic,reply_parameters={'message_id':r['msg']});x['media_sent']=True;x['photo_uncertain']=False
      except TGError:
       x['photo_uncertain']=False;self.db.update(x['url'],data=json.dumps(x));raise
     elif body and not x.get('body_sent') and not r['extra']:
      lim=950 if x.get('media_sent') else 3900
      if len(text)<lim:
-      await self.api('editMessageCaption' if x.get('media_sent') else 'editMessageText',chat_id=self.group,message_id=r['msg'],parse_mode='HTML',**({'caption':text} if x.get('media_sent') else {'text':text}));x['body_sent']=True
+      await self.api('editMessageCaption' if x.get('mode') in ('image','photo_short') else 'editMessageText',chat_id=self.group,message_id=r['msg'],parse_mode='HTML',**({'caption':text} if x.get('mode') in ('image','photo_short') else {'text':text}));x['body_sent']=True
     self.db.update(x['url'],data=json.dumps(x))
     if body and not x.get('body_sent'):await self.continue_body(x['url'],x,r['topic'],body,r['msg'])
    except TGError as e:self.db.log('enrichment Telegram '+str(e.d.get('error_code')))
    except Exception as e:self.db.log('enrichment '+type(e).__name__)
+ async def reclassify_archive(self):
+  if self.db.get('archive_rules_v13')!='1':
+   for r in self.db.rows("WHERE state='archive'"):
+    x=json.loads(r['data']);k=classify(x)
+    if rejection(x) or (x.get('body') and not k):
+     self.db.update(r['url'],state='ignored',kind='');self.db.log('archive rejected: '+(rejection(x) or 'classification')+' '+r['url'])
+    elif k:self.db.update(r['url'],kind=k)
+   self.db.set('archive_rules_v13','1')
+  # Verify up to two old entries per cycle, persisted cursor; never enqueue archive items.
+  cursor=int(self.db.get('archive_cursor_v13','0'))
+  rows=self.db.c.execute("SELECT rowid AS rid,* FROM news WHERE state='archive' AND rowid>? ORDER BY rowid LIMIT 2",(cursor,)).fetchall()
+  for r in rows:
+   if not self.active():return
+   x=json.loads(r['data'])
+   try:
+    a=await self.fetch_article(x)
+    if a:
+     k=classify(a);self.db.update(r['url'],data=json.dumps(a),title=a['title'],kind=k or '',state='archive' if k else 'ignored');self.db.log('archive verified: '+str(k)+' '+r['url'])
+   except Block:return
+   except Exception as e:self.db.log('archive review '+type(e).__name__+' '+r['url'])
+   self.db.set('archive_cursor_v13',r['rid'])
+ async def pipeline_test(self):
+  # Synthetic event through the actual process/publish path; isolated DB and fake Telegram only.
+  import tempfile
+  with tempfile.TemporaryDirectory() as tmp:
+   b=object.__new__(Bot);b.db=Store(Path(tmp)/'test.sqlite3');b.group=-100;b.admin=1;b.authorized=True
+   for k,v in [('enabled','1'),('topic','999'),('start',time.time()-60),('format','full'),('categories',','.join(LABELS))]:b.db.set(k,v)
+   calls=[]
+   async def fake_api(method,**kw):calls.append((method,kw));return {'message_id':123}
+   async def fetch(x):return {**x,'body':'Example Player has completed a permanent transfer from Chelsea to Example FC.'}
+   b.api=fake_api;b.fetch_article=fetch
+   x=dict(url=BASE+'/en/news/article/synthetic-test',id='synthetic-test',title='Example Player departs Chelsea on permanent transfer',category="Men's Team",category_url='',image='https://img.chelseafc.com/image/upload/test.jpg',date=time.time(),restricted=False,body='',listing_verified=True)
+   try:
+    b.db.add(x);await b.process();n=len(calls);await b.process();r=b.db.rows()[0];ok=r['state']=='sent' and n==1 and len(calls)==n and calls[0][0]=='sendPhoto' and calls[0][1]['message_thread_id']==999 and 'Example FC' in calls[0][1]['caption'];return 'Pipeline: '+('PASS' if ok else 'FAIL')+' | изолированная база, имитация Telegram, реальная очередь и антидубли. В группу ничего не отправлено.'
+   finally:b.db.c.close()
  async def cycle(self):
   while True:
    self.wake.clear()
    if self.active():
     async with self.lock:
-     try:await self.process();await self.discover();await self.process();await self.enrich();self.db.set('last',datetime.now(timezone.utc).isoformat())
+     try:await self.process();await self.discover();await self.process();await self.enrich();self.db.set('last',datetime.now(timezone.utc).isoformat());await self.reclassify_archive()
      except Block as e:self.db.log(str(e))
      except Exception as e:self.db.log('cycle '+type(e).__name__)
    try:await asyncio.wait_for(self.wake.wait(),max(120,int(self.db.get('interval'))))
@@ -172,7 +254,7 @@ class Bot:
  async def command(self,m):
   if m.get('chat',{}).get('type')!='private' or m.get('from',{}).get('id')!=self.admin:return
   t=m.get('text','').strip();parts=t.split();cmd=parts[0].split('@')[0] if parts else ''
-  if cmd in ('/start','/help'):await self.send(self.status()+'\n\n/topic ID — тема\n/on /off — режим\n/status /check /diagnostics\n/interval 120\n/format full|link\n/categories — список\n/category TYPE on|off\n/test 1|5|10 — архив в ЛС\n/testtopic — тест темы\n/backup — SQLite\n/uncertain — неясная доставка\n/queue — очередь\n/latest — обнаруженные объявления',reply_markup={'keyboard':[[{'text':'/status'},{'text':'/check'}],[{'text':'/on'},{'text':'/off'}],[{'text':'/diagnostics'},{'text':'/test 5'}],[{'text':'/testtopic'},{'text':'/backup'}]],'resize_keyboard':True});return
+  if cmd in ('/start','/help'):await self.send(self.status()+'\n\n/topic ID — тема\n/on /off — режим\n/status /check /diagnostics\n/interval 120\n/format full|link\n/categories — список\n/category TYPE on|off\n/test 1|5|10 — архив в ЛС\n/testtopic — тест темы\n/backup — SQLite\n/uncertain — неясная доставка\n/queue — очередь\n/latest — события по дате\n/pipeline — безопасный тест очереди',reply_markup={'keyboard':[[{'text':'/status'},{'text':'/check'}],[{'text':'/on'},{'text':'/off'}],[{'text':'/diagnostics'},{'text':'/test 5'}],[{'text':'/testtopic'},{'text':'/backup'}]],'resize_keyboard':True});return
   if cmd=='/topic' and len(parts)==2:
    n=int(parts[1]);
    if n<=1 or n in (28,34,86,1787,341):await self.send('Выберите отдельную тему (не существующие темы ботов).');return
@@ -187,9 +269,10 @@ class Bot:
   elif cmd=='/categories':await self.send('\n'.join(k+' '+v for k,v in LABELS.items())+'\nАктивны: '+self.db.get('categories'));return
   elif cmd=='/category' and len(parts)==3 and parts[1].replace('_',' ').upper() in LABELS and parts[2] in ('on','off'):
    a=set(self.db.get('categories').split(','));a.add(parts[1].replace('_',' ').upper()) if parts[2]=='on' else a.discard(parts[1].replace('_',' ').upper());self.db.set('categories',','.join(sorted(a)))
-  elif cmd=='/check':self.wake.set();await self.send('Проверка запрошена; ограничения доступа сохраняются.');return
+  elif cmd=='/check':self.wake.set();await self.send('Проверка запрошена. '+('Активна защитная пауза.' if float(self.db.get('pause','0'))>time.time() else 'Защитной паузы нет.'));return
+  elif cmd=='/pipeline':await self.send(await self.pipeline_test());return
   elif cmd in ('/queue','/latest'):
-   rows=self.db.rows("WHERE state IN ('pending','uncertain') ORDER BY first DESC LIMIT 15" if cmd=='/queue' else "WHERE state IN ('archive','sent','pending') AND kind!='' ORDER BY first DESC LIMIT 15")
+   rows=self.db.rows("WHERE state IN ('pending','uncertain') ORDER BY first DESC LIMIT 15" if cmd=='/queue' else "WHERE state IN ('archive','sent','pending') AND kind!='' ORDER BY COALESCE(CAST(json_extract(data,'$.date') AS REAL),0) DESC,first DESC LIMIT 15")
    lines=[]
    for r in rows:
     x=json.loads(r['data']);date=datetime.fromtimestamp(x['date'],timezone.utc).isoformat() if x.get('date') else 'дата не подтверждена';lines.append(f'{r["state"]} | {r["kind"]} | {date}\n{r["title"]}\n{r["url"]}')
@@ -213,7 +296,7 @@ class Bot:
     text=self.render(x,k,body);short=self.render(x,k);sent=False;included=False
     if self.authorized and x['image']:
      try:
-      included=len(text)<950;await self.api('sendPhoto',chat_id=self.admin,photo=x['image'],caption=text if included else short,parse_mode='HTML');sent=True
+      included=len(text)<950;await self.photo(chat_id=self.admin,photo=x['image'],caption=text if included else short,parse_mode='HTML');sent=True
      except TGError as e:
       if e.d.get('error_code')!=400:raise
     if not sent:

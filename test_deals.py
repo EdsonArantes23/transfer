@@ -55,7 +55,6 @@ class FullTests(RuntimeTests):
  async def test_staff_exclusions(self):
   for title in ('Chelsea midfielder appointed Ecuador captain','New CPO director appointed','Chelsea Foundation appoints two new trustees'):
    self.assertIsNone(classify({**self.x,'title':title}))
-if __name__=='__main__':unittest.main(verbosity=2)
 
 class ReliabilityTests(unittest.TestCase):
  def sample(self,title,body=''):
@@ -83,3 +82,55 @@ class RecoveryTests(RuntimeTests):
   self.b.api=api;await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT','Confirmed transfer.');self.b.db.update(self.x['url'],next=0)
   async def fetch(a):return {**a,'body':'Confirmed transfer.'}
   self.b.fetch_article=fetch;await self.b.enrich();self.assertTrue(any(c[0]=='editMessageMedia' for c in self.calls));self.assertTrue(json.loads(self.b.db.rows()[0]['data'])['media_sent'])
+
+class FinalRulesTests(unittest.TestCase):
+ def sample(self,title,body=''):
+  return dict(title=title,body=body,category="Men's Team",category_url='',url=BASE+'/en/news/article/test')
+ def test_media_watch(self):
+  self.assertIsNone(classify(self.sample('Media Watch: Conte to be appointed as Tottenham boss, Bettinelli makes Chelsea goalkeeper claim')))
+ def test_reactions(self):
+  for title in ('Xabi Alonso thrilled great personality Joao Pedro has signed new contract',"Alonso on Palmer's new contract: You want to keep the best for years",'Former team-mates react to Frank Lampard appointment'):
+   self.assertIsNone(classify(self.sample(title)),title)
+ def test_staff_departure(self):
+  self.assertEqual(classify(self.sample('Gianfranco Zola departs Chelsea','Gianfranco Zola, our assistant first-team coach, has left Chelsea.')),'STAFF DEPARTURE')
+ def test_player_not_staff(self):
+  self.assertEqual(classify(self.sample('Player departs Chelsea','The defender has left Chelsea. Head coach thanks him.')),'TRANSFER OUT')
+ def test_date_sources(self):
+  expected=timestamp('2026-12-07T10:00:00Z')
+  self.assertEqual(publication_date(BeautifulSoup('<meta property="article:published_time" content="2026-12-07T10:00:00Z">','html.parser'),{}),expected)
+  self.assertEqual(publication_date(BeautifulSoup('<script type="application/ld+json">{"@graph":[{"@type":"NewsArticle","datePublished":"2026-12-07T10:00:00Z"}]}</script>','html.parser'),{}),expected)
+ def test_modified_not_published(self):
+  self.assertEqual(publication_date(BeautifulSoup('<meta property="article:modified_time" content="2026-12-07T10:00:00Z">','html.parser'),{'dateModified':'2026-12-07T10:00:00Z'}),0)
+ def test_date_only(self):self.assertEqual(timestamp('2026-12-07'),0)
+
+class FinalRuntimeTests(RuntimeTests):
+ async def test_pipeline(self):
+  self.assertIn('PASS',await self.b.pipeline_test());self.assertEqual(self.calls,[])
+ async def test_upload_fallback(self):
+  from main import TGError
+  async def api(method,**kw):
+   if method=='sendPhoto':raise TGError({'error_code':400,'description':'Bad photo'})
+   self.calls.append((method,kw));return {'message_id':42}
+  async def download(url):return b'fake image','image/jpeg'
+  async def upload(payload,kw):self.calls.append(('multipart',kw));return {'message_id':42}
+  self.b.api=api;self.b.download_photo=download;self.b.multipart_photo=upload
+  await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT','Example text')
+  self.assertEqual(self.calls[0][0],'multipart');self.assertEqual(self.calls[0][1]['message_thread_id'],999);self.assertTrue(json.loads(self.b.db.rows()[0]['data'])['media_sent'])
+ async def test_unknown_photo_no_upload(self):
+  async def api(*a,**kw):raise TimeoutError()
+  async def download(url):self.fail('Unknown outcome must not retry')
+  self.b.api=api;self.b.download_photo=download
+  await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT','Example text');self.assertEqual(self.b.db.rows()[0]['state'],'uncertain')
+ async def test_archive_reclassify(self):
+  x={**self.x,'title':'Media Watch: Conte to be appointed as Tottenham boss'};self.b.db.update(x['url'],data=json.dumps(x),state='archive')
+  await self.b.reclassify_archive();self.assertEqual(self.b.db.rows()[0]['state'],'ignored');self.assertEqual(self.calls,[])
+ async def test_archive_staff_reclassify(self):
+  x={**self.x,'title':'Gianfranco Zola departs Chelsea'};self.b.db.update(x['url'],data=json.dumps(x),state='archive')
+  async def fetch(a):return {**a,'body':'Gianfranco Zola, our assistant coach, has left Chelsea.','date':time.time()-86400}
+  self.b.fetch_article=fetch;await self.b.reclassify_archive();self.assertEqual(self.b.db.rows()[0]['kind'],'STAFF DEPARTURE');self.assertEqual(self.b.db.rows()[0]['state'],'archive');self.assertEqual(self.calls,[])
+ async def test_latest_sort(self):
+  for i,date in enumerate((time.time()-50,time.time()-500)):
+   x={**self.x,'url':BASE+'/en/news/article/test'+str(i),'id':str(i),'title':'Player '+str(i)+' departs Chelsea','date':date};self.b.db.add(x,True)
+  await self.b.command({'chat':{'type':'private'},'from':{'id':1},'text':'/latest'});text=self.calls[-1][1]['text'];self.assertLess(text.index('Player 0'),text.index('Player 1'))
+
+if __name__=='__main__':unittest.main(verbosity=2)

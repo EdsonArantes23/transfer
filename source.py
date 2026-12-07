@@ -19,7 +19,9 @@ def image(v):
  return ''
 def timestamp(v):
  try:
-  x=dt.datetime.fromisoformat(str(v).replace('Z','+00:00')); return x.replace(tzinfo=x.tzinfo or dt.timezone.utc).timestamp()
+  raw=str(v);
+  if not re.search(r'\d{2}:\d{2}',raw):return 0
+  x=dt.datetime.fromisoformat(raw.replace('Z','+00:00')); return x.replace(tzinfo=x.tzinfo or dt.timezone.utc).timestamp()
  except (ValueError,TypeError): return 0
 
 def item(x):
@@ -61,12 +63,25 @@ def _classify(a):
  if re.search(r'\bcompletes (?:permanent (?:transfer|move)|transfer to|chelsea transfer)\b',t): return 'TRANSFER'
  return None
 
+def rejection(a):
+ t=norm(a['title']); u=norm(a['url']); b=norm(a.get('body',''))[:650]
+ if re.search(r'\bmedia watch\b|\bpaper talk\b|\bpress review\b|/media-watch',t+' '+u):return 'press review'
+ if re.search(r'\b(thrilled|delighted|excited|reacts?|reaction|reflects?|speaks?|discusses?|explains?|reveals?|hails?|praises?|determined|repay|thoughts on)\b',t) and not re.search(r'^chelsea (?:fc |football club )?(?:is|are) delighted to (?:announce|confirm)',t):return 'reaction or interview'
+ if re.search(r'\bon\s+.{1,80}(?:contract|appointment|signing|transfer|loan)\b',t) and not re.search(r'\bon (?:a |an )?(?:permanent|season.long|short.term|long.term|loan)\b',t):return 'commentary about event'
+ if re.search(r'\b(to be|set to|expected to|reportedly|could|might|linked with|in talks)\b',t):return 'unconfirmed'
+ return ''
+
 def classify(a):
+ if rejection(a):return None
  t=norm(a['title']); b=norm(a.get('body','')); lead=b[:450]
  if re.search(r"\b(song|fixtures?|policy|sanctions|appeals|tickets?|kit|trailer|schedule|soundtrack|documentary)\b",t) and not re.search(r'\b(players?|squad) (?:retained|released)\b',t):return None
  if re.search(r'\b(reacts?|reaction|inspirational|conversations|excitement|determined|repay|reflects?|speaks?|discusses?|from the archive|former team.mates|on his|on her|on the)\b',t):return None
  if re.search(r'\b(to be|will be|could be|set to|expected to) (released|appointed|signed)\b',t):return None
  k=_classify(a)
+ # Role must describe the subject of the announcement, not a quoted coach later in the article.
+ if k in ('TRANSFER OUT','TRANSFER IN','TRANSFER') and re.search(r'\b(?:assistant (?:first.team )?(?:coach|manager)|member of (?:the |our )?(?:coaching|backroom) staff|coaching staff|head coach|technical director)\b',lead):
+  first=re.split(r'[.!?]',lead,1)[0]
+  if re.search(r'\b(?:assistant (?:first.team )?(?:coach|manager)|head coach|technical director|coaching staff)\b',first) and not re.search(r'\b(player|striker|midfielder|defender|goalkeeper|permanent transfer)\b',first):return 'STAFF DEPARTURE' if k=='TRANSFER OUT' else 'STAFF APPOINTMENT'
  if k=='RELEASED' and not re.search(r'\b(players?|retained|free agent|released by chelsea|released from|released at the end)\b',t+' '+lead):return None
  if k=='STAFF APPOINTMENT' and not re.search(r'\b(coach|manager|director|head|officer|president|staff|leadership|sporting|technical|advisor|adviser)\b',t+' '+lead):return None
  if k in ('TRANSFER','LOAN','TRANSFER OUT','LOAN OUT','TRANSFER IN','LOAN IN'):
@@ -75,6 +90,27 @@ def classify(a):
   if k in ('TRANSFER','LOAN') and re.search(r'(?:permanent (?:transfer|move)|loan (?:move|switch)|transfer) to (?!chelsea\b)[a-z]',lead+' '+t):return k+' OUT'
   if k=='LOAN' and re.search(r'has joined (?!chelsea\b).{1,100} on loan',lead):return 'LOAN OUT'
  return k
+
+def publication_date(s,d):
+ # Only publication fields; never use dateModified, current time, or a date from article prose.
+ for key in ('date','publishedDate','publicationDate','datePublished','firstPublishedAt','releaseDate'):
+  if (v:=timestamp(d.get(key))):return v
+ for n in s.select('meta[property="article:published_time"],meta[itemprop="datePublished"],meta[name="datePublished"],time[itemprop="datePublished"]'):
+  if (v:=timestamp(n.get('content') or n.get('datetime'))):return v
+ def walk(obj):
+  if isinstance(obj,list):
+   for x in obj:yield from walk(x)
+  elif isinstance(obj,dict):
+   typ=obj.get('@type',[]);typ=[typ] if isinstance(typ,str) else typ
+   if any(x in ('NewsArticle','Article','BlogPosting') for x in (typ or [])):
+    yield timestamp(obj.get('datePublished'))
+   if '@graph' in obj:yield from walk(obj['@graph'])
+ for n in s.select('script[type="application/ld+json"]'):
+  try:
+   for v in walk(json.loads(n.string or n.get_text())):
+    if v:return v
+  except (ValueError,TypeError):pass
+ return 0
 
 def article(raw,a):
  s=BeautifulSoup(raw,'html.parser'); h=props(s,'ArticleHeader'); d=h.get('articleHeaderDetails') or {}; overlay=props(s,'ArticleLoginOverlay')
@@ -88,7 +124,7 @@ def article(raw,a):
    if (n.name!='li' and n.find_parent('li')) or n.find_parent(attrs={'data-component':True}): continue
    text=n.get_text(' ',strip=True)
    if text and text not in blocks: blocks.append(text)
- return {**a,'title':d['title'],'category':c.get('title') or a['category'],'category_url':c.get('url') or a['category_url'],'date':timestamp(d.get('date')) or a['date'],'image':image((h.get('header') or {}).get('backgroundImage')) or a['image'],'body':'\n\n'.join(blocks)}
+ return {**a,'title':d['title'],'category':c.get('title') or a['category'],'category_url':c.get('url') or a['category_url'],'date':publication_date(s,d) or a['date'],'image':image((h.get('header') or {}).get('backgroundImage')) or a['image'],'body':'\n\n'.join(blocks)}
 
 # Runtime transport: no authentication or restricted redirects.
 import time,httpx,unicodedata
