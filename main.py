@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime,timezone
 import httpx
 from source import *
-VERSION='1.1 Official Transfers & Staff — Full Article'
+VERSION='1.2 Official Transfers & Staff — Reliability'
 class Store:
  def __init__(self,path):
   self.c=sqlite3.connect(path);self.c.row_factory=sqlite3.Row
@@ -12,7 +12,7 @@ class Store:
  def set(self,k,v):self.c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(k,str(v)));self.c.commit()
  def log(self,s):self.c.execute('INSERT INTO journal VALUES(?,?)',(time.time(),str(s)[:1500]));self.c.execute('DELETE FROM journal WHERE rowid NOT IN (SELECT rowid FROM journal ORDER BY rowid DESC LIMIT 1000)');self.c.commit()
  def add(self,x,baseline=False):
-  k=classify(x); k=k or ('review' if 'club statement' in x['title'].lower() else ''); old=bool(x['date']) and x['date']<float(self.get('start',str(time.time())))-86400
+  k=classify(x); k=k or ('review' if 'club statement' in x['title'].lower() else ''); old=bool(x['date']) and x['date']<float(self.get('start',str(time.time())))
   state='archive' if baseline or old else 'pending' if k else 'ignored'
   # Undated search results need a verified publication date before live sending.
   self.c.execute('INSERT OR IGNORE INTO news(url,id,title,data,state,kind,first,next) VALUES(?,?,?,?,?,?,?,?)',(x['url'],x['id'] or x['url'],x['title'],json.dumps(x,ensure_ascii=False),state,k,time.time(),0));self.c.commit()
@@ -77,9 +77,10 @@ class Bot:
     try:m=await self.api('sendPhoto',chat_id=self.group,message_thread_id=topic,photo=photo,caption=text if len(text)<950 else short,parse_mode='HTML');mode='image' if len(text)<950 else 'photo_short'
     except TGError as e:
      if e.d.get('error_code')!=400:raise
+     self.db.log('photo rejected: '+str(e.d.get('description',''))[:300]+' '+url)
      m=await self.send(text if len(text)<3900 else short,self.group,message_thread_id=topic,parse_mode='HTML');mode='text' if len(text)<3900 else 'text_short'
    else:m=await self.send(text if len(text)<3900 else short,self.group,message_thread_id=topic,parse_mode='HTML');mode='text' if len(text)<3900 else 'text_short'
-   x['mode']=mode;x['media_sent']=mode in ('image','photo_short');x['body_sent']=bool(body and not mode.endswith('short'));self.db.update(url,state='sent',msg=m['message_id'],data=json.dumps(x),next=time.time()+900);self.db.log('sent '+url)
+   x['delivery_body']=body if mode.endswith('short') else '';x['mode']=mode;x['media_sent']=mode in ('image','photo_short');x['body_sent']=bool(body and not mode.endswith('short'));self.db.update(url,state='sent',msg=m['message_id'],data=json.dumps(x),next=time.time()+900);self.db.log(f'sent {url} topic={topic} photo={x["media_sent"]} chars={len(body)} delay_since_discovery={time.time()-r["first"]:.1f}s')
    if body and mode.endswith('short'):await self.continue_body(url,x,topic,body,m['message_id'])
   except TGError as e:
    row=self.db.rows('WHERE url=?',(url,))[0]
@@ -91,13 +92,14 @@ class Bot:
    self.db.log('delivery '+type(e).__name__)
  async def continue_body(self,url,x,topic,body,msg):
   import textwrap
+  body=x.get('delivery_body') or body;x['delivery_body']=body;self.db.update(url,data=json.dumps(x))
   chunks=textwrap.wrap(body,3000,replace_whitespace=False,drop_whitespace=False)
   row=self.db.rows('WHERE url=?',(url,))[0]
   for i in range(row['extra'],len(chunks)):
    # Unknown outcome is never automatically retried.
    self.db.update(url,state='sending')
    await self.send(f'Part {i+1}/{len(chunks)}\n\n'+chunks[i],self.group,message_thread_id=topic,reply_parameters={'message_id':msg});self.db.update(url,extra=i+1,state='sent')
-  x['body_sent']=True;self.db.update(url,data=json.dumps(x),state='sent')
+  x['body_sent']=True;x.pop('delivery_body',None);self.db.update(url,data=json.dumps(x),state='sent')
  async def process(self):
   for r in self.db.rows("WHERE state='pending' AND next<=? ORDER BY first DESC LIMIT 20",(time.time(),)):
    if not self.active():return
@@ -105,18 +107,20 @@ class Bot:
    try:
     if not x['restricted']:a=await self.fetch_article(x)
    except Block:
-    if k in self.db.get('categories').split(',') and x.get('listing_verified') and (not x['date'] or x['date']>=float(self.db.get('start'))-86400) and x['category'].lower() in ("men's team",'academy','cobham next gen','under-18s','u18s'):
+    if classify(x)==k and k in self.db.get('categories').split(',') and x.get('listing_verified') and (float(self.db.get('start'))<=x['date']<=time.time()+300) and x['category'].lower() in ("men's team",'academy','cobham next gen','under-18s','u18s'):
      await self.publish(r,x,k);continue
     self.db.update(x['url'],next=time.time()+900);continue
    except Exception as e:self.db.log('article '+type(e).__name__+' '+x['url'])
-   if not a and not x.get('listing_verified'):
+   if not a and (not x.get('listing_verified') or not x['date']):
     self.db.update(x['url'],next=time.time()+1800);continue
    if a:
-    x.update({z:a[z] for z in ('category','category_url','date','image') if a.get(z)});body=a['body'];k=classify({**x,'body':body});self.db.log(f"article parsed: {len(body)} chars; category={k}; image={bool(x['image'])}; {x['url']}")
+    x.update({z:a[z] for z in ('title','category','category_url','date','image') if a.get(z)});body=a['body'];k=classify({**x,'body':body});self.db.log(f"article parsed: {len(body)} chars; category={k}; image={bool(x['image'])}; {x['url']}")
+   self.db.update(x['url'],data=json.dumps(x),kind=k or '')
    if k=='review':self.db.update(x['url'],next=time.time()+1800);continue
-   if not k:self.db.update(x['url'],state='ignored');continue
+   if not k:self.db.update(x['url'],state='ignored');self.db.log('ignored: classification '+x['url']);continue
    if (x['category'].lower()=='transfer news' and not a) or (x.get('search_mode') and not x['date']) or (not x['date'] and not x.get('listing_verified')):self.db.update(x['url'],next=time.time()+1800);continue
-   if x['date'] and x['date']<float(self.db.get('start'))-86400:self.db.update(x['url'],state='archive');continue
+   if x['date'] and x['date']<float(self.db.get('start')):self.db.update(x['url'],state='archive');self.db.log('archive: before activation '+x['url']);continue
+   if not x['date'] or x['date']>time.time()+300:self.db.update(x['url'],next=time.time()+1800);self.db.log('pending: unverified publication date '+x['url']);continue
    if not re.search(r'men.s team|mens-team|academy|cobham|u18|under-18|club|transfer news|transfer-news', x['category']+' '+x.get('category_url',''),re.I):self.db.update(x['url'],next=time.time()+1800);continue
    if k not in self.db.get('categories').split(','):self.db.update(x['url'],state='ignored');continue
    # Same normalized headline within a bounded interval, not a permanent person-level ban.
@@ -132,11 +136,18 @@ class Bot:
    except Block:return
    except Exception as e:self.db.log('enrichment '+type(e).__name__);continue
    if not a or not classify(a):continue
+   if r['topic']!=self.topic():continue
    self.db.log(f"enrichment parsed: {len(a['body'])} chars; {x['url']}")
    body=a['body'] if want else ''; pic=a.get('image'); short=self.render(x,r['kind']); text=self.render(x,r['kind'],body)
    try:
-    if pic and not x.get('media_sent') and not x.get('body_sent'):
+    if pic and not x.get('media_sent') and not x.get('photo_uncertain') and not r['extra'] and (not x.get('body_sent') or (body and len(text)<950)):
      await self.api('editMessageMedia',chat_id=self.group,message_id=r['msg'],media={'type':'photo','media':pic,'caption':text if len(text)<950 else short,'parse_mode':'HTML'});x['media_sent']=True;x['mode']='image';x['body_sent']=bool(body and len(text)<950)
+    elif pic and not x.get('media_sent') and x.get('body_sent') and not x.get('photo_uncertain'):
+     x['photo_uncertain']=True;self.db.update(x['url'],data=json.dumps(x))
+     try:
+      await self.api('sendPhoto',chat_id=self.group,message_thread_id=r['topic'],photo=pic,reply_parameters={'message_id':r['msg']});x['media_sent']=True;x['photo_uncertain']=False
+     except TGError:
+      x['photo_uncertain']=False;self.db.update(x['url'],data=json.dumps(x));raise
     elif body and not x.get('body_sent') and not r['extra']:
      lim=950 if x.get('media_sent') else 3900
      if len(text)<lim:
@@ -147,12 +158,12 @@ class Bot:
    except Exception as e:self.db.log('enrichment '+type(e).__name__)
  async def cycle(self):
   while True:
+   self.wake.clear()
    if self.active():
     async with self.lock:
      try:await self.process();await self.discover();await self.process();await self.enrich();self.db.set('last',datetime.now(timezone.utc).isoformat())
      except Block as e:self.db.log(str(e))
      except Exception as e:self.db.log('cycle '+type(e).__name__)
-   self.wake.clear()
    try:await asyncio.wait_for(self.wake.wait(),max(120,int(self.db.get('interval'))))
    except asyncio.TimeoutError:pass
  async def document(self,name,data):
@@ -161,7 +172,7 @@ class Bot:
  async def command(self,m):
   if m.get('chat',{}).get('type')!='private' or m.get('from',{}).get('id')!=self.admin:return
   t=m.get('text','').strip();parts=t.split();cmd=parts[0].split('@')[0] if parts else ''
-  if cmd in ('/start','/help'):await self.send(self.status()+'\n\n/topic ID — тема\n/on /off — режим\n/status /check /diagnostics\n/interval 120\n/format full|link\n/categories — список\n/category TYPE on|off\n/test 1|5|10 — архив в ЛС\n/testtopic — тест темы\n/backup — SQLite\n/uncertain — неясная доставка',reply_markup={'keyboard':[[{'text':'/status'},{'text':'/check'}],[{'text':'/on'},{'text':'/off'}],[{'text':'/diagnostics'},{'text':'/test 5'}],[{'text':'/testtopic'},{'text':'/backup'}]],'resize_keyboard':True});return
+  if cmd in ('/start','/help'):await self.send(self.status()+'\n\n/topic ID — тема\n/on /off — режим\n/status /check /diagnostics\n/interval 120\n/format full|link\n/categories — список\n/category TYPE on|off\n/test 1|5|10 — архив в ЛС\n/testtopic — тест темы\n/backup — SQLite\n/uncertain — неясная доставка\n/queue — очередь\n/latest — обнаруженные объявления',reply_markup={'keyboard':[[{'text':'/status'},{'text':'/check'}],[{'text':'/on'},{'text':'/off'}],[{'text':'/diagnostics'},{'text':'/test 5'}],[{'text':'/testtopic'},{'text':'/backup'}]],'resize_keyboard':True});return
   if cmd=='/topic' and len(parts)==2:
    n=int(parts[1]);
    if n<=1 or n in (28,34,86,1787,341):await self.send('Выберите отдельную тему (не существующие темы ботов).');return
@@ -177,7 +188,13 @@ class Bot:
   elif cmd=='/category' and len(parts)==3 and parts[1].replace('_',' ').upper() in LABELS and parts[2] in ('on','off'):
    a=set(self.db.get('categories').split(','));a.add(parts[1].replace('_',' ').upper()) if parts[2]=='on' else a.discard(parts[1].replace('_',' ').upper());self.db.set('categories',','.join(sorted(a)))
   elif cmd=='/check':self.wake.set();await self.send('Проверка запрошена; ограничения доступа сохраняются.');return
-  elif cmd=='/diagnostics':await self.document('BLUECORE_Deals_diagnostics.txt',(self.status()+'\n\n'+self.db.report()).encode());return
+  elif cmd in ('/queue','/latest'):
+   rows=self.db.rows("WHERE state IN ('pending','uncertain') ORDER BY first DESC LIMIT 15" if cmd=='/queue' else "WHERE state IN ('archive','sent','pending') AND kind!='' ORDER BY first DESC LIMIT 15")
+   lines=[]
+   for r in rows:
+    x=json.loads(r['data']);date=datetime.fromtimestamp(x['date'],timezone.utc).isoformat() if x.get('date') else 'дата не подтверждена';lines.append(f'{r["state"]} | {r["kind"]} | {date}\n{r["title"]}\n{r["url"]}')
+   await self.send(('\n\n'.join(lines) or 'Нет записей')[:3900]);return
+  elif cmd=='/diagnostics':await self.document('BLUECORE_Deals_diagnostics.txt',(self.status()+'\n\nОчередь:\n'+'\n'.join(r['state']+' | '+r['title']+' | '+r['url'] for r in self.db.rows("WHERE state IN ('pending','uncertain')"))+'\n\n'+self.db.report()).encode());return
   elif cmd=='/testtopic':
    if not self.valid():await self.send('Тема не назначена');return
    await self.send('BLUECORE Official Transfers & Staff — topic test',self.group,message_thread_id=self.topic());await self.send('Тест отправлен');return
@@ -205,7 +222,8 @@ class Bot:
      import textwrap
      chunks=textwrap.wrap(body,3000,replace_whitespace=False,drop_whitespace=False)
      for i,chunk in enumerate(chunks):await self.send(f'Part {i+1}/{len(chunks)}\n\n'+chunk)
-    if note:self.db.log(note+' '+x['url']);await self.send(note)
+    if note:
+     note+=f'; фото отправлено: {sent}';self.db.log(note+' '+x['url']);await self.send(note)
    return
   elif cmd=='/backup':
    p=self.dir/'backup.sqlite3';dest=sqlite3.connect(p);self.db.c.backup(dest);dest.close();await self.document('deals.sqlite3',p.read_bytes());p.unlink();return

@@ -32,7 +32,7 @@ def listing(raw):
 def search(d):
  if not isinstance(d,dict) or not isinstance(d.get('items'),list): raise ValueError('Missing items array')
  return [a for x in d['items'] if (a:=item(x))]
-def classify(a):
+def _classify(a):
  t=a['title'].lower().replace('’',"'"); c=(a['category']+' '+a.get('category_url','')).lower(); body=a.get('body','').lower(); u=a['url'].lower()
  if re.search(r"women|cfcw|ladies|girls|female",c+' '+t+' '+u) or re.search(r'\b(chelsea women|women.s team|women.s super league|she has joined|she has signed|she will join|her new contract)\b',body): return None
  if re.search(r'gallery|in pictures|interview|first training|first session|first words|squad number|facts you|things you|everything you|round.up|loan report|loan watch|loan update|loan round|deadline day|transfer window|summer transfers|career in|remembered|nominated|award|ticket|rumou?r|linked with|could |might |in talks|on why|on experience|on joy|can.t wait|dream|watch |highlights|preview|report:',t): return None
@@ -60,6 +60,21 @@ def classify(a):
  if re.search(r'\b(departs|leaves|joins (?!chelsea)|moves to)\b',t) and (re.search(r'men.s team|mens-team|academy|transfer news|transfer-news|cobham|u18',c) or 'chelsea' in t): return 'TRANSFER OUT'
  if re.search(r'\bcompletes (?:permanent (?:transfer|move)|transfer to|chelsea transfer)\b',t): return 'TRANSFER'
  return None
+
+def classify(a):
+ t=norm(a['title']); b=norm(a.get('body','')); lead=b[:450]
+ if re.search(r"\b(song|fixtures?|policy|sanctions|appeals|tickets?|kit|trailer|schedule|soundtrack|documentary)\b",t) and not re.search(r'\b(players?|squad) (?:retained|released)\b',t):return None
+ if re.search(r'\b(reacts?|reaction|inspirational|conversations|excitement|determined|repay|reflects?|speaks?|discusses?|from the archive|former team.mates|on his|on her|on the)\b',t):return None
+ if re.search(r'\b(to be|will be|could be|set to|expected to) (released|appointed|signed)\b',t):return None
+ k=_classify(a)
+ if k=='RELEASED' and not re.search(r'\b(players?|retained|free agent|released by chelsea|released from|released at the end)\b',t+' '+lead):return None
+ if k=='STAFF APPOINTMENT' and not re.search(r'\b(coach|manager|director|head|officer|president|staff|leadership|sporting|technical|advisor|adviser)\b',t+' '+lead):return None
+ if k in ('TRANSFER','LOAN','TRANSFER OUT','LOAN OUT','TRANSFER IN','LOAN IN'):
+  if re.search(r'(?:from chelsea|leaves? chelsea|depart(?:s|ed)? chelsea|end(?:s|ing)? his time at chelsea)',lead):return 'LOAN OUT' if k.startswith('LOAN') else 'TRANSFER OUT'
+  if re.search(r'(?:has joined|joins|has signed for|signed for|transfer to|move to) chelsea\b',lead):return 'LOAN IN' if k.startswith('LOAN') else 'TRANSFER IN'
+  if k in ('TRANSFER','LOAN') and re.search(r'(?:permanent (?:transfer|move)|loan (?:move|switch)|transfer) to (?!chelsea\b)[a-z]',lead+' '+t):return k+' OUT'
+  if k=='LOAN' and re.search(r'has joined (?!chelsea\b).{1,100} on loan',lead):return 'LOAN OUT'
+ return k
 
 def article(raw,a):
  s=BeautifulSoup(raw,'html.parser'); h=props(s,'ArticleHeader'); d=h.get('articleHeaderDetails') or {}; overlay=props(s,'ArticleLoginOverlay')

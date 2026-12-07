@@ -38,7 +38,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
  async def test_protected_topic(self):
   self.b.db.set('topic',86);await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT');self.assertEqual(self.calls,[])
  async def test_article_pause(self):
-  self.b.db.set('pause',time.time()+900);await self.b.process();self.assertEqual(self.b.db.rows()[0]['state'],'sent');self.assertEqual(self.calls[0][0],'sendPhoto')
+  self.x['date']=time.time();self.b.db.update(self.x['url'],data=json.dumps(self.x));self.b.db.set('pause',time.time()+900);await self.b.process();self.assertEqual(self.b.db.rows()[0]['state'],'sent');self.assertEqual(self.calls[0][0],'sendPhoto')
  async def test_unknown_delivery(self):
   async def fail(*a,**k):raise TimeoutError()
   self.b.api=fail;await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT');self.assertEqual(self.b.db.rows()[0]['state'],'uncertain')
@@ -56,3 +56,30 @@ class FullTests(RuntimeTests):
   for title in ('Chelsea midfielder appointed Ecuador captain','New CPO director appointed','Chelsea Foundation appoints two new trustees'):
    self.assertIsNone(classify({**self.x,'title':title}))
 if __name__=='__main__':unittest.main(verbosity=2)
+
+class ReliabilityTests(unittest.TestCase):
+ def sample(self,title,body=''):
+  return dict(title=title,body=body,category="Men's Team",category_url='',url=BASE+'/en/news/article/test')
+ def test_release_false_positives(self):
+  for title in ('Updated supporter sanctions and appeals policy released','New Chelsea song by Olly Hite released','Premier League fixtures to be released on Thursday','Chelsea player reacts to appointment'):
+   self.assertIsNone(classify(self.sample(title)),title)
+ def test_direction(self):
+  self.assertEqual(classify(self.sample('Deivid Washington completes permanent transfer','Deivid Washington has completed a permanent transfer to RC Strasbourg.')),'TRANSFER OUT')
+  self.assertEqual(classify(self.sample('Axel Disasi completes loan switch','Axel Disasi has joined Crystal Palace on loan.')),'LOAN OUT')
+ def test_real_release(self):
+  self.assertEqual(classify(self.sample('Chelsea retained and released players confirmed')),'RELEASED')
+class RecoveryTests(RuntimeTests):
+ async def test_old_pending(self):
+  async def fetch(a):return {**a,'date':time.time()-3600,'body':'Confirmed transfer.'}
+  self.b.fetch_article=fetch;await self.b.process();self.assertEqual(self.b.db.rows()[0]['state'],'archive');self.assertFalse(self.calls)
+ async def test_undated_pending(self):
+  async def fetch(a):return {**a,'date':0,'body':'Confirmed transfer.'}
+  self.b.fetch_article=fetch;await self.b.process();self.assertEqual(self.b.db.rows()[0]['state'],'pending');self.assertFalse(self.calls)
+ async def test_photo_recovery(self):
+  from main import TGError
+  async def api(method,**kw):
+   if method=='sendPhoto':raise TGError({'error_code':400,'description':'Bad photo'})
+   self.calls.append((method,kw));return {'message_id':42}
+  self.b.api=api;await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT','Confirmed transfer.');self.b.db.update(self.x['url'],next=0)
+  async def fetch(a):return {**a,'body':'Confirmed transfer.'}
+  self.b.fetch_article=fetch;await self.b.enrich();self.assertTrue(any(c[0]=='editMessageMedia' for c in self.calls));self.assertTrue(json.loads(self.b.db.rows()[0]['data'])['media_sent'])
