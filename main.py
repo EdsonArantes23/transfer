@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime,timezone
 import httpx
 from source import *
-VERSION='1.0 Official Transfers & Staff'
+VERSION='1.1 Official Transfers & Staff — Full Article'
 class Store:
  def __init__(self,path):
   self.c=sqlite3.connect(path);self.c.row_factory=sqlite3.Row
@@ -109,8 +109,10 @@ class Bot:
      await self.publish(r,x,k);continue
     self.db.update(x['url'],next=time.time()+900);continue
    except Exception as e:self.db.log('article '+type(e).__name__+' '+x['url'])
+   if not a and not x.get('listing_verified'):
+    self.db.update(x['url'],next=time.time()+1800);continue
    if a:
-    x.update({z:a[z] for z in ('category','category_url','date','image') if a.get(z)});body=a['body'];k=classify({**x,'body':body})
+    x.update({z:a[z] for z in ('category','category_url','date','image') if a.get(z)});body=a['body'];k=classify({**x,'body':body});self.db.log(f"article parsed: {len(body)} chars; category={k}; image={bool(x['image'])}; {x['url']}")
    if k=='review':self.db.update(x['url'],next=time.time()+1800);continue
    if not k:self.db.update(x['url'],state='ignored');continue
    if (x['category'].lower()=='transfer news' and not a) or (x.get('search_mode') and not x['date']) or (not x['date'] and not x.get('listing_verified')):self.db.update(x['url'],next=time.time()+1800);continue
@@ -130,6 +132,7 @@ class Bot:
    except Block:return
    except Exception as e:self.db.log('enrichment '+type(e).__name__);continue
    if not a or not classify(a):continue
+   self.db.log(f"enrichment parsed: {len(a['body'])} chars; {x['url']}")
    body=a['body'] if want else ''; pic=a.get('image'); short=self.render(x,r['kind']); text=self.render(x,r['kind'],body)
    try:
     if pic and not x.get('media_sent') and not x.get('body_sent'):
@@ -181,11 +184,28 @@ class Bot:
   elif cmd=='/test':
    n=min(10,max(1,int(parts[1]) if len(parts)>1 else 1));a=json.loads(Path(__file__).with_name('archive.json').read_text());xs=[x for d in a for x in search(d) if classify(x) in LABELS];await self.send('АРХИВНЫЙ ТЕСТ — не новые события')
    for x in xs[:n]:
-    text=self.render(x,classify(x));
+    body='';k=classify(x);note=''
+    if self.authorized and self.db.get('format')=='full':
+     try:
+      async with self.lock:a=await self.fetch_article(x)
+      if a:
+       if not classify(a):await self.send('Архив: исключено фильтром '+x['title']);continue
+       x=a;k=classify(a);body=a['body'];note=f'Тест: извлечено {len(body)} символов; фото: {bool(x["image"])}'
+      else:note='Тест: статья требует авторизации'
+     except Exception as e:note='Тест: полный текст недоступен — '+type(e).__name__
+    text=self.render(x,k,body);short=self.render(x,k);sent=False;included=False
     if self.authorized and x['image']:
-     try:await self.api('sendPhoto',chat_id=self.admin,photo=x['image'],caption=text,parse_mode='HTML');continue
-     except TGError:pass
-    await self.send(text,parse_mode='HTML')
+     try:
+      included=len(text)<950;await self.api('sendPhoto',chat_id=self.admin,photo=x['image'],caption=text if included else short,parse_mode='HTML');sent=True
+     except TGError as e:
+      if e.d.get('error_code')!=400:raise
+    if not sent:
+     included=len(text)<3900;await self.send(text if included else short,parse_mode='HTML')
+    if body and not included:
+     import textwrap
+     chunks=textwrap.wrap(body,3000,replace_whitespace=False,drop_whitespace=False)
+     for i,chunk in enumerate(chunks):await self.send(f'Part {i+1}/{len(chunks)}\n\n'+chunk)
+    if note:self.db.log(note+' '+x['url']);await self.send(note)
    return
   elif cmd=='/backup':
    p=self.dir/'backup.sqlite3';dest=sqlite3.connect(p);self.db.c.backup(dest);dest.close();await self.document('deals.sqlite3',p.read_bytes());p.unlink();return
@@ -200,6 +220,6 @@ class Bot:
       self.offset=u['update_id']+1
       try:await self.command(u.get('message',{}))
       except Exception as e:self.db.log('admin '+type(e).__name__);await self.send('Ошибка команды: '+type(e).__name__)
-    except Exception as e:self.db.log('poll '+type(e).__name__);await asyncio.sleep(5)
+    except Exception as e:self.db.log('poll '+type(e).__name__+(' code='+str(e.d.get('error_code')) if isinstance(e,TGError) else ''));await asyncio.sleep(5)
   finally:task.cancel();await self.client.http.aclose();await self.tg.aclose()
 if __name__=='__main__':asyncio.run(Bot().run())

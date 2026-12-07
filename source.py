@@ -37,6 +37,7 @@ def classify(a):
  if re.search(r"women|cfcw|ladies|girls|female",c+' '+t+' '+u) or re.search(r'\b(chelsea women|women.s team|women.s super league|she has joined|she has signed|she will join|her new contract)\b',body): return None
  if re.search(r'gallery|in pictures|interview|first training|first session|first words|squad number|facts you|things you|everything you|round.up|loan report|loan watch|loan update|loan round|deadline day|transfer window|summer transfers|career in|remembered|nominated|award|ticket|rumou?r|linked with|could |might |in talks|on why|on experience|on joy|can.t wait|dream|watch |highlights|preview|report:',t): return None
  if re.search(r'\b(subject to|agreement in principle|transfer agreed|deal agreed)\b',t): return None
+ if re.search(r'\b(captain|national team|ecuador captain|patron|pitch owners|cpo|foundation|trustees)\b',t): return None
  # Transfer category can include women or old articles: require non-female category and explicit event phrase.
  if re.search(r'\b(board|director|chairman|chief executive|ceo)\b',t) and re.search(r'appoint|joins|depart|leaves|steps down|resigns',t): return 'BOARD CHANGES'
  if re.search(r'\b(appointed|appoints|appointment|named as)\b',t): return 'STAFF APPOINTMENT'
@@ -69,7 +70,7 @@ def article(raw,a):
   summary=root.select_one('.news-article-page__summary')
   if summary: blocks.append(summary.get_text(' ',strip=True))
   for n in root.select('contentful-rich-text p,contentful-rich-text h2,contentful-rich-text h3,contentful-rich-text li'):
-   if n.find_parent('li') or n.find_parent(attrs={'data-component':True}): continue
+   if (n.name!='li' and n.find_parent('li')) or n.find_parent(attrs={'data-component':True}): continue
    text=n.get_text(' ',strip=True)
    if text and text not in blocks: blocks.append(text)
  return {**a,'title':d['title'],'category':c.get('title') or a['category'],'category_url':c.get('url') or a['category_url'],'date':timestamp(d.get('date')) or a['date'],'image':image((h.get('header') or {}).get('backgroundImage')) or a['image'],'body':'\n\n'.join(blocks)}

@@ -42,4 +42,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
  async def test_unknown_delivery(self):
   async def fail(*a,**k):raise TimeoutError()
   self.b.api=fail;await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT');self.assertEqual(self.b.db.rows()[0]['state'],'uncertain')
+class FullTests(RuntimeTests):
+ async def test_auto_new(self):
+  x={**self.x,'date':time.time(),'listing_verified':True};self.b.db.update(x['url'],data=json.dumps(x),kind=classify(x));body='Confirmed permanent transfer. '+('Additional details. '*250)
+  async def fetch(a):return {**a,'body':body}
+  self.b.fetch_article=fetch
+  await self.b.process();r=self.b.db.rows()[0];self.assertEqual(r['state'],'sent');self.assertTrue(json.loads(r['data'])['body_sent']);self.assertEqual(self.calls[0][0],'sendPhoto');self.assertTrue(all(c[1]['message_thread_id']==999 for c in self.calls));n=len(self.calls);await self.b.process();self.assertEqual(len(self.calls),n)
+ async def test_live_archive(self):
+  async def fetch(a):return {**a,'body':'Confirmed announcement. '*10}
+  self.b.fetch_article=fetch
+  await self.b.command({'chat':{'type':'private'},'from':{'id':1},'text':'/test 1'});self.assertTrue(any('Confirmed announcement.' in c[1].get('caption','') for c in self.calls));self.assertTrue(all(c[1]['chat_id']==1 for c in self.calls))
+ async def test_staff_exclusions(self):
+  for title in ('Chelsea midfielder appointed Ecuador captain','New CPO director appointed','Chelsea Foundation appoints two new trustees'):
+   self.assertIsNone(classify({**self.x,'title':title}))
 if __name__=='__main__':unittest.main(verbosity=2)
