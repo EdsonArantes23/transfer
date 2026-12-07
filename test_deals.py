@@ -1,0 +1,45 @@
+import unittest,json,tempfile,os,time,asyncio
+from pathlib import Path
+from source import *
+from main import Store,Bot
+class Tests(unittest.TestCase):
+ def setUp(self):self.items=[x for d in json.loads(Path(__file__).with_name('archive.json').read_text()) for x in search(d)]
+ def test_archive(self):self.assertEqual(len(self.items),75)
+ def test_women(self):
+  for x in self.items:
+   if 'women' in x['category'].lower():self.assertIsNone(classify(x),x['title'])
+ def test_interviews(self):
+  for x in self.items:
+   if any(z in x['title'].lower() for z in ('interview','gallery:','deadline day','squad number','facts you')):self.assertIsNone(classify(x),x['title'])
+ def test_examples(self):
+  for name in ('Nicolas Jackson departs','Tosin Adarabioyo departs','Alfie Osborne joins','Landon Emenalo completes','Trevoh Chalobah leaves'):
+   self.assertTrue(classify(next(x for x in self.items if x['title'].startswith(name))))
+ def test_image(self):self.assertTrue(self.items[0]['image'].startswith('https://img.chelseafc.com/'))
+ def test_url(self):self.assertIsNone(url('https://evil.example/en/news/article/foo'))
+ def test_dedup(self):
+  d=Store(':memory:');d.set('start',time.time());x=self.items[0];d.add(x);d.add(x);self.assertEqual(len(d.rows()),1)
+ def test_baseline(self):
+  d=Store(':memory:');d.add(self.items[0],True);self.assertEqual(d.rows()[0]['state'],'archive')
+ def test_restart(self):
+  with tempfile.TemporaryDirectory() as t:
+   p=Path(t)/'db';d=Store(p);d.add(self.items[0]);d.update(self.items[0]['url'],state='sending');d.c.close();d=Store(p);self.assertEqual(d.rows()[0]['state'],'uncertain');d.c.close()
+ def test_staff(self):
+  x={**self.items[0],'title':'Club statement: John Smith','body':'Chelsea head coach John Smith has departed the club.'};self.assertEqual(classify(x),'STAFF DEPARTURE')
+ def test_old(self):
+  d=Store(':memory:');d.set('start',time.time());d.add({**self.items[0],'date':time.time()-10*86400});self.assertEqual(d.rows()[0]['state'],'archive')
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+ async def asyncSetUp(self):
+  self.tmp=tempfile.TemporaryDirectory();os.environ.update(BOT_TOKEN='test',ADMIN_ID='1',GROUP_ID='-100',DATA_DIR=self.tmp.name,OFFICIAL_REPUBLISH_AUTHORIZED='1');self.b=Bot();self.b.db.set('topic',999);self.b.db.set('enabled','1');self.x=search(json.loads(Path(__file__).with_name('archive.json').read_text())[0])[0];self.x['listing_verified']=True;self.b.db.add(self.x);self.calls=[]
+  async def api(method,**kw):self.calls.append((method,kw));return {'message_id':42}
+  self.b.api=api
+ async def asyncTearDown(self):await self.b.client.http.aclose();await self.b.tg.aclose();self.b.db.c.close();self.tmp.cleanup()
+ async def test_publish_photo(self):
+  await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT','Example text');self.assertEqual(self.calls[0][0],'sendPhoto');self.assertEqual(self.calls[0][1]['message_thread_id'],999);self.assertEqual(self.b.db.rows()[0]['state'],'sent')
+ async def test_protected_topic(self):
+  self.b.db.set('topic',86);await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT');self.assertEqual(self.calls,[])
+ async def test_article_pause(self):
+  self.b.db.set('pause',time.time()+900);await self.b.process();self.assertEqual(self.b.db.rows()[0]['state'],'sent');self.assertEqual(self.calls[0][0],'sendPhoto')
+ async def test_unknown_delivery(self):
+  async def fail(*a,**k):raise TimeoutError()
+  self.b.api=fail;await self.b.publish(self.b.db.rows()[0],self.x,'TRANSFER OUT');self.assertEqual(self.b.db.rows()[0]['state'],'uncertain')
+if __name__=='__main__':unittest.main(verbosity=2)
